@@ -1,6 +1,6 @@
 """
-Trading environment for reinforcement learning.
-Implements Gymnasium/Gym interface for neural network training.
+Simplified trading environment for reinforcement learning.
+Executes trades at 15-minute candle closes only.
 """
 
 import gymnasium as gym
@@ -15,17 +15,20 @@ from .portfolio import Portfolio
 
 class TradingEnvironment(gym.Env):
     """
-    Ethereum-USD trading environment with multiple position sizing options.
+    Simplified Ethereum-USD trading environment.
+
+    Core Conditions:
+    - Trades execute at 15-minute candle closes
+    - Buy: x, 2x, or 4x quantity
+    - Sell: x, 2x, or 4x quantity
 
     Action Space:
         - 0: Hold
         - 1-3: Buy (x, 2x, 4x quantity)
-        - 4-6: Sell/Square (25%, 50%, 100% of long positions)
-        - 7-9: Short (x, 2x, 4x quantity)
-        - 10-12: Cover (25%, 50%, 100% of short positions)
+        - 4-6: Sell (x, 2x, 4x quantity)
 
     Observation Space:
-        - Price data (OHLCV)
+        - Price data (OHLCV) for last N candles
         - Technical indicators
         - Position information
         - Portfolio metrics
@@ -38,8 +41,7 @@ class TradingEnvironment(gym.Env):
         df: pd.DataFrame,
         initial_balance: float = 10000.0,
         commission_rate: float = 0.001,
-        leverage: float = 1.0,
-        base_position_size: float = 0.1,  # 10% of capital
+        base_position_size: float = 0.1,  # 10% of capital per x
         window_size: int = 50,
         max_steps: Optional[int] = None
     ):
@@ -47,12 +49,11 @@ class TradingEnvironment(gym.Env):
         Initialize trading environment.
 
         Args:
-            df: DataFrame with OHLCV and indicator data
+            df: DataFrame with 15-min OHLCV and indicator data
             initial_balance: Starting capital
-            commission_rate: Transaction fee as decimal
-            leverage: Maximum leverage
+            commission_rate: Transaction fee as decimal (0.1% = 0.001)
             base_position_size: Base position size as fraction of capital
-            window_size: Number of historical steps in observation
+            window_size: Number of historical candles in observation
             max_steps: Maximum steps per episode (None = full dataset)
         """
         super().__init__()
@@ -60,7 +61,6 @@ class TradingEnvironment(gym.Env):
         self.df = df.reset_index(drop=True)
         self.initial_balance = initial_balance
         self.commission_rate = commission_rate
-        self.leverage = leverage
         self.base_position_size = base_position_size
         self.window_size = window_size
         self.max_steps = max_steps or len(df)
@@ -69,18 +69,15 @@ class TradingEnvironment(gym.Env):
         self.portfolio = Portfolio(
             initial_balance=initial_balance,
             commission_rate=commission_rate,
-            leverage=leverage
+            leverage=1.0  # No leverage for simplicity
         )
 
-        # Define action space
-        # 0=hold, 1-3=buy(x,2x,4x), 4-6=sell(25%,50%,100%),
-        # 7-9=short(x,2x,4x), 10-12=cover(25%,50%,100%)
-        self.action_space = spaces.Discrete(13)
+        # Define action space: 0=hold, 1-3=buy(x,2x,4x), 4-6=sell(x,2x,4x)
+        self.action_space = spaces.Discrete(7)
 
         # Define observation space
-        # We'll include: price features + indicators + position info
         self.feature_columns = self._get_feature_columns()
-        n_features = len(self.feature_columns) + 6  # +6 for portfolio metrics
+        n_features = len(self.feature_columns) + 4  # +4 for portfolio metrics
 
         self.observation_space = spaces.Box(
             low=-np.inf,
@@ -95,12 +92,8 @@ class TradingEnvironment(gym.Env):
 
     def _get_feature_columns(self) -> list:
         """Get list of feature columns from DataFrame."""
-        # Basic OHLCV
         base_cols = ['open', 'high', 'low', 'close', 'volume']
-
-        # Add all other columns as features (indicators)
         indicator_cols = [col for col in self.df.columns if col not in base_cols]
-
         return base_cols + indicator_cols
 
     def _get_observation(self) -> np.ndarray:
@@ -110,16 +103,20 @@ class TradingEnvironment(gym.Env):
         Returns:
             Array of shape (window_size, n_features)
         """
-        # Get historical window of market data
+        # Get historical window of market data (last N candles)
         start_idx = max(0, self.current_step - self.window_size + 1)
         end_idx = self.current_step + 1
 
-        window_data = self.df.loc[start_idx:end_idx, self.feature_columns].values
+        # Use iloc for precise slicing (excludes end_idx)
+        window_data = self.df.iloc[start_idx:end_idx][self.feature_columns].values
 
-        # Pad if necessary
+        # Pad if necessary (at start of episode)
         if len(window_data) < self.window_size:
             padding = np.zeros((self.window_size - len(window_data), len(self.feature_columns)))
             window_data = np.vstack([padding, window_data])
+        elif len(window_data) > self.window_size:
+            # Take only the last window_size rows if we got too many
+            window_data = window_data[-self.window_size:]
 
         # Normalize prices by current close price
         current_price = self.df.loc[self.current_step, 'close']
@@ -142,9 +139,7 @@ class TradingEnvironment(gym.Env):
             self.portfolio.balance / self.initial_balance,  # Normalized balance
             self.portfolio.equity(current_price) / self.initial_balance,  # Normalized equity
             self.portfolio.long_position_size,  # Long position quantity
-            self.portfolio.short_position_size,  # Short position quantity
             self.portfolio.unrealized_pnl(current_price) / self.initial_balance,  # Normalized unrealized P&L
-            len(self.portfolio.positions) / 10.0,  # Number of open positions (normalized)
         ])
 
         return features
@@ -159,7 +154,7 @@ class TradingEnvironment(gym.Env):
 
         Args:
             multiplier: 1, 2, or 4
-            current_price: Current market price
+            current_price: Current market price (candle close)
 
         Returns:
             Position size in quantity
@@ -172,14 +167,15 @@ class TradingEnvironment(gym.Env):
 
     def _execute_action(self, action: int) -> Dict[str, Any]:
         """
-        Execute trading action.
+        Execute trading action at candle close.
 
         Args:
-            action: Action index (0-12)
+            action: Action index (0-6)
 
         Returns:
             Dict with execution details
         """
+        # All trades execute at the close price of the current 15-min candle
         current_price = self.df.loc[self.current_step, 'close']
         timestamp = self.df.index[self.current_step] if hasattr(self.df.index[0], 'timestamp') else datetime.now()
 
@@ -207,63 +203,43 @@ class TradingEnvironment(gym.Env):
                 'position_size': size if success else 0
             })
 
-        # Actions 4-6: Sell/Square (25%, 50%, 100%)
+        # Actions 4-6: Sell (x, 2x, 4x)
         elif 4 <= action <= 6:
-            percentages = [0.25, 0.50, 1.0]
-            pct = percentages[action - 4]
-
-            # Close long positions
-            long_positions = [i for i, p in enumerate(self.portfolio.positions) if p.type == 'long']
-            closed_trades = []
-
-            for pos_idx in reversed(long_positions):  # Close in reverse to maintain indices
-                pos = self.portfolio.positions[pos_idx]
-                close_size = pos.size * pct
-
-                trade = self.portfolio.close_position(pos_idx, current_price, timestamp, close_size)
-                if trade:
-                    closed_trades.append(trade)
-
-            info.update({
-                'action_type': f'sell_{int(pct*100)}pct',
-                'success': len(closed_trades) > 0,
-                'trades_closed': len(closed_trades)
-            })
-
-        # Actions 7-9: Short (x, 2x, 4x)
-        elif 7 <= action <= 9:
-            multiplier = [1, 2, 4][action - 7]
+            multiplier = [1, 2, 4][action - 4]
             size = self._calculate_position_size(multiplier, current_price)
 
-            success = self.portfolio.open_position('short', size, current_price, timestamp)
-
-            info.update({
-                'action_type': f'short_{multiplier}x',
-                'success': success,
-                'position_size': size if success else 0
-            })
-
-        # Actions 10-12: Cover (25%, 50%, 100%)
-        elif 10 <= action <= 12:
-            percentages = [0.25, 0.50, 1.0]
-            pct = percentages[action - 10]
-
-            # Close short positions
-            short_positions = [i for i, p in enumerate(self.portfolio.positions) if p.type == 'short']
+            # Close long positions up to the requested size
+            remaining_to_close = size
             closed_trades = []
 
-            for pos_idx in reversed(short_positions):
-                pos = self.portfolio.positions[pos_idx]
-                close_size = pos.size * pct
+            # Close positions FIFO (first in, first out)
+            # Always use index 0 because positions shift after each close
+            while remaining_to_close > 0 and len(self.portfolio.positions) > 0:
+                # Find first long position
+                long_pos_idx = None
+                for idx, pos in enumerate(self.portfolio.positions):
+                    if pos.type == 'long':
+                        long_pos_idx = idx
+                        break
 
-                trade = self.portfolio.close_position(pos_idx, current_price, timestamp, close_size)
+                if long_pos_idx is None:
+                    break  # No more long positions
+
+                pos = self.portfolio.positions[long_pos_idx]
+
+                # Close this position (fully or partially)
+                close_size = min(pos.size, remaining_to_close)
+                trade = self.portfolio.close_position(long_pos_idx, current_price, timestamp, close_size)
+
                 if trade:
                     closed_trades.append(trade)
+                    remaining_to_close -= close_size
 
             info.update({
-                'action_type': f'cover_{int(pct*100)}pct',
+                'action_type': f'sell_{multiplier}x',
                 'success': len(closed_trades) > 0,
-                'trades_closed': len(closed_trades)
+                'trades_closed': len(closed_trades),
+                'size_closed': size - remaining_to_close
             })
 
         return info
@@ -272,35 +248,31 @@ class TradingEnvironment(gym.Env):
         """
         Calculate reward for the current step.
 
-        Reward is based on:
-        - Change in equity
+        Reward based on:
+        - Change in equity (profit/loss)
         - Risk-adjusted returns
-        - Penalty for excessive trading
+        - Drawdown penalty
         """
         # Equity change reward
         equity_change = current_equity - prev_equity
         equity_return = equity_change / prev_equity if prev_equity > 0 else 0
 
-        # Sharpe-like reward (penalize volatility)
-        reward = equity_return * 100  # Scale up
+        # Scale up for learning
+        reward = equity_return * 100
 
-        # Penalize excessive drawdown
+        # Penalize drawdown from peak
         max_equity = max(self.portfolio.equity_curve)
         drawdown = (max_equity - current_equity) / max_equity if max_equity > 0 else 0
         reward -= drawdown * 10
-
-        # Small penalty for holding too many positions (encourage focused trading)
-        position_penalty = len(self.portfolio.positions) * 0.01
-        reward -= position_penalty
 
         return reward
 
     def step(self, action: int) -> Tuple[np.ndarray, float, bool, bool, Dict]:
         """
-        Execute one step in the environment.
+        Execute one step (one 15-min candle) in the environment.
 
         Args:
-            action: Action to take
+            action: Action to take at candle close
 
         Returns:
             Tuple of (observation, reward, terminated, truncated, info)
@@ -308,10 +280,10 @@ class TradingEnvironment(gym.Env):
         current_price = self.df.loc[self.current_step, 'close']
         prev_equity = self.portfolio.equity(current_price)
 
-        # Execute action
+        # Execute action at candle close
         action_info = self._execute_action(action)
 
-        # Move to next step
+        # Move to next candle
         self.current_step += 1
 
         # Check if episode is done
@@ -329,7 +301,7 @@ class TradingEnvironment(gym.Env):
             observation = self._get_observation()
             current_price = self.df.loc[self.current_step, 'close']
         else:
-            observation = self._get_observation()  # Final observation
+            observation = self._get_observation()
 
         # Update portfolio
         self.portfolio.update(current_price)
@@ -342,6 +314,7 @@ class TradingEnvironment(gym.Env):
         info = {
             **action_info,
             'step': self.current_step,
+            'candle': self.current_step,  # Candle number
             'price': current_price,
             'equity': current_equity,
             'balance': self.portfolio.balance,
@@ -352,7 +325,7 @@ class TradingEnvironment(gym.Env):
         # Check for bankruptcy
         if current_equity <= 0:
             terminated = True
-            reward = -100  # Large penalty for going bankrupt
+            reward = -100  # Large penalty
 
         return observation, reward, terminated, truncated, info
 
@@ -371,6 +344,7 @@ class TradingEnvironment(gym.Env):
 
         info = {
             'step': self.current_step,
+            'candle': self.current_step,
             'price': self.df.loc[self.current_step, 'close']
         }
 
@@ -382,14 +356,12 @@ class TradingEnvironment(gym.Env):
         equity = self.portfolio.equity(current_price)
 
         print(f"\n{'='*60}")
-        print(f"Step: {self.current_step}/{len(self.df)}")
+        print(f"Candle: {self.current_step}/{len(self.df)}")
         print(f"Price: ${current_price:.2f}")
         print(f"Balance: ${self.portfolio.balance:.2f}")
         print(f"Equity: ${equity:.2f}")
         print(f"Return: {((equity / self.initial_balance - 1) * 100):.2f}%")
-        print(f"Positions: {len(self.portfolio.positions)} "
-              f"(Long: {self.portfolio.long_position_size:.4f}, "
-              f"Short: {self.portfolio.short_position_size:.4f})")
+        print(f"Long Positions: {self.portfolio.long_position_size:.4f}")
         print(f"Total Trades: {self.portfolio.total_trades}")
         print(f"{'='*60}\n")
 
