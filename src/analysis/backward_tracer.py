@@ -85,7 +85,8 @@ class BackwardTracer:
         prices = self.df['close'].values
 
         # Smooth prices to reduce noise
-        smoothed = pd.Series(prices).rolling(window=window, center=True).mean().fillna(prices)
+        price_series = pd.Series(prices)
+        smoothed = price_series.rolling(window=window, center=True).mean().fillna(method='bfill').fillna(method='ffill')
 
         # Find local minima and maxima
         local_min = argrelextrema(smoothed.values, np.less, order=order)[0]
