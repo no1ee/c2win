@@ -354,22 +354,22 @@ class RollingWindowTracer:
             recent_success = np.mean(self.pattern_success_rate['sell_overbought'][-5:])
             sell_confidence *= (1 + recent_success)
 
-        # Determine action
+        # Determine action (LOWERED THRESHOLDS FOR MORE AGGRESSIVE TRADING)
         if current_position == 0:  # No position
-            if buy_confidence > 0.3:
+            if buy_confidence > 0.05:  # Much lower threshold
                 # Determine size based on confidence
-                if buy_confidence > 0.7:
+                if buy_confidence > 0.3:
                     return 1, 4  # Buy 4x
-                elif buy_confidence > 0.5:
+                elif buy_confidence > 0.15:
                     return 1, 2  # Buy 2x
                 else:
                     return 1, 1  # Buy 1x
         else:  # Have position
-            if sell_confidence > 0.3:
+            if sell_confidence > 0.05:  # Much lower threshold
                 # Determine sell size based on confidence
-                if sell_confidence > 0.7:
+                if sell_confidence > 0.3:
                     return 2, 4  # Sell 4x
-                elif sell_confidence > 0.5:
+                elif sell_confidence > 0.15:
                     return 2, 2  # Sell 2x
                 else:
                     return 2, 1  # Sell 1x
